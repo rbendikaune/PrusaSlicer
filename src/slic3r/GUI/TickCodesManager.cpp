@@ -594,6 +594,84 @@ bool TickCodeManager::switch_code_for_tick(std::set<TickCode>::iterator it, Type
     return true;
 }
 
+bool TickCodeManager::move_tick(int from, int to, int max_tick)
+{
+    if (from == to || to < 1 || to > max_tick || has_tick(to))
+        return false;
+    auto it = ticks.find(TickCode{ from });
+    if (it == ticks.end())
+        return false;
+
+    TickCode moved = *it;
+    moved.tick = to;
+    ticks.erase(it);
+    ticks.emplace(moved);
+    return true;
+}
+
+int TickCodeManager::neighbour_free_tick(int from, int dir, int max_tick) const
+{
+    for (int tick = from + dir; tick >= 1 && tick <= max_tick; tick += dir)
+        if (ticks.find(TickCode{ tick }) == ticks.end())
+            return tick;
+    return -1;
+}
+
+std::string TickCodeManager::command_for_tick(const TickCode& tick)
+{
+    switch (tick.type) {
+    case ColorChange: return gcode(ColorChange);
+    case ToolChange:  return "T" + std::to_string(std::max(0, tick.extruder - 1));
+    case PausePrint:  return tick.extra.empty() ? gcode(PausePrint) : "M117 " + tick.extra + "\n" + gcode(PausePrint);
+    case Template:    return gcode(Template);
+    default:          return tick.extra;
+    }
+}
+
+bool TickCodeManager::change_tick_type(int tick, Type type_to, int extruder, double print_z)
+{
+    auto it = ticks.find(TickCode{ tick });
+    if (it == ticks.end())
+        return false;
+
+    if (type_to == ColorChange || type_to == ToolChange) {
+        if (it->type == type_to && it->extruder == extruder)
+            return false;
+        return switch_code_for_tick(it, type_to, std::max(1, extruder));
+    }
+
+    // Copy before calling a dialog: the iterator may become invalid meanwhile (see edit_tick()).
+    TickCode changed_tick = *it;
+    if (type_to == PausePrint) {
+        if (changed_tick.type == PausePrint)
+            return false;
+        const std::string msg = get_pause_print_msg(m_pause_print_msg, print_z);
+        if (msg.empty())
+            return false;
+        m_pause_print_msg  = msg;
+        changed_tick.extra = msg;
+    }
+    else if (type_to == Template) {
+        if (changed_tick.type == Template || gcode(Template).empty())
+            return false;
+        changed_tick.extra.clear();
+    }
+    else { // Custom
+        const std::string code = get_custom_code(command_for_tick(changed_tick), print_z);
+        if (code.empty())
+            return false;
+        changed_tick.extra = code;
+    }
+    changed_tick.type  = type_to;
+    changed_tick.color.clear();
+
+    if (it = ticks.find(changed_tick); it == ticks.end())
+        return false;
+    ticks.erase(it);
+    ticks.emplace(changed_tick);
+    return true;
+}
+
 void TickCodeManager::erase_all_ticks_with_code(Type type)
 {
     for (auto it{ ticks.begin() }, end{ ticks.end() }; it != end; ) {

@@ -152,6 +152,13 @@ private:
     bool        m_show_ruler_bg         { true };
     bool        m_show_cog_menu         { false };
     bool        m_show_edit_menu        { false };
+    // tick which the edit menu / "move to height" window operates on
+    int         m_menu_tick             { -1 };
+    // tick being dragged with the mouse and its current target position
+    int         m_drag_tick             { -1 };
+    int         m_drag_target           { -1 };
+    bool        m_jump_moves_tick       { false };
+    std::string m_jump_error;
     bool        m_seq_top_layer_only    { false };
     int         m_pos_on_move           { -1 };
 
@@ -183,9 +190,17 @@ private:
     void        render_cog_menu();
     void        render_edit_menu();
     bool        render_button(const wchar_t btn_icon, const wchar_t btn_icon_hovered, const std::string& label_id, const ImVec2& pos, FocusedItem focus, int tick = -1);
+    bool        render_tick_swatch(const std::string& label_id, const ImVec2& pos, float side, ImU32 color, int tick);
+    void        process_tick_mouse(int tick, bool hovered);
+    void        process_tick_drag(const ImRect& slideable_region);
+    int         tick_from_coord(float coord, const ImRect& slideable_region) const;
+    ImU32       get_tick_color(std::set<TickCode>::const_iterator it, ImU32 default_color) const;
 
-    void        add_code_as_tick(Type type, int selected_extruder = -1);
+    void        add_code_as_tick(Type type, int selected_extruder = -1, int tick = -1);
     void        edit_tick(int tick = -1);
+    void        open_tick_menu(int tick);
+    void        move_tick(int from, int to);
+    bool        change_tick_type(int tick, Type type);
     void        discard_all_thicks();
     void        process_jump_to_value();
     bool        can_edit() const;
@@ -207,7 +222,7 @@ private:
     std::string m_selectable_color;
 
     void        render_add_tick_menu();
-    bool        render_multi_extruders_menu(bool switch_current_code = false);
+    bool        render_multi_extruders_menu(bool switch_current_code = false, int tick = -1);
     bool        render_jump_to_window(const ImVec2& pos, double* active_value, double min_z, double max_z);
     void        render_color_picker();
 

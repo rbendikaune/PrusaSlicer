@@ -223,6 +223,8 @@ void DSForLayers::draw_ticks(const ImRect& slideable_region)
                 ImGuiPureWrap::tooltip(get_tooltip(tick_it->tick), ImGui::GetFontSize() * 20.f);
             }
             is_hovered_tick = true;
+            if (can_edit() && ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+                open_tick_menu(tick_it->tick);
             m_ctrl.SetHoveredRegion(tick_hover_box);
             if (m_ctrl.IsLClickOnHoveredPos())
                 m_ctrl.IsActiveHigherThumb() ? SetHigherPos(tick_it->tick) : SetLowerPos(tick_it->tick);
@@ -264,6 +266,8 @@ void DSForLayers::draw_ticks(const ImRect& slideable_region)
         else if (tick_it->type == ColorChange || tick_it->type == ToolChange) {
             if (m_ticks.is_conflict_tick(*tick_it, m_mode, m_values[tick_it->tick]))
                 activate_this_tick = render_button(ImGui::ErrorTick, ImGui::ErrorTickHovered, btn_label, icon_pos, fiTick, tick_it->tick);
+            else
+                activate_this_tick = render_tick_swatch(btn_label, icon_pos, icon_side, get_tick_color(tick_it, tick_clr), tick_it->tick);
         }
         else if (tick_it->type == CustomGCode::PausePrint)
             activate_this_tick = render_button(ImGui::PausePrint, ImGui::PausePrintHovered, btn_label, icon_pos, fiTick, tick_it->tick);
@@ -277,6 +281,8 @@ void DSForLayers::draw_ticks(const ImRect& slideable_region)
 
         ++tick_it;
     }
+
+    process_tick_drag(slideable_region);
 }
 
 void DSForLayers::draw_ruler(const ImRect& slideable_region)
@@ -599,7 +605,7 @@ void DSForLayers::draw_colored_band(const ImRect& groove, const ImRect& slideabl
 
     if (m_focus == fiColorBand) {
         if (rclicked_tick > 0)
-            edit_tick(rclicked_tick);
+            open_tick_menu(rclicked_tick);
         else if (auto tip = get_tooltip(); !tip.empty())
             ImGuiPureWrap::tooltip(tip, ImGui::GetFontSize() * 20.f);
     }
@@ -614,14 +620,17 @@ void DSForLayers::render_menu()
 
     ImGui::PushStyleColor(ImGuiCol_::ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
 
-    if (m_ctrl.IsRClickOnThumb())
+    if (m_ctrl.IsRClickOnThumb() && can_edit() && m_ticks.has_tick(m_ctrl.GetActivePos()))
+        open_tick_menu(m_ctrl.GetActivePos());
+
+    if (m_show_edit_menu)
+        ImGui::OpenPopup("edit_menu_popup");
+    else if (m_ctrl.IsRClickOnThumb())
         ImGui::OpenPopup("slider_full_menu_popup");
     else if (m_show_just_color_change_menu)
         ImGui::OpenPopup("slider_add_tick_menu_popup");
     else if (m_show_cog_menu)
         ImGui::OpenPopup("cog_menu_popup");
-    else if (m_show_edit_menu)
-        ImGui::OpenPopup("edit_menu_popup");
 
     if (can_edit())
         render_add_tick_menu();
@@ -679,7 +688,7 @@ void DSForLayers::render_add_tick_menu()
     }
 }
 
-bool DSForLayers::render_multi_extruders_menu(bool switch_current_code/* = false*/)
+bool DSForLayers::render_multi_extruders_menu(bool switch_current_code/* = false*/, int tick/* = -1*/)
 {
     bool ret = false;
 
@@ -690,7 +699,8 @@ bool DSForLayers::render_multi_extruders_menu(bool switch_current_code/* = false
     int extruders_cnt = colors.size();
 
     if (extruders_cnt > 1) {
-        const int tick = m_ctrl.GetActivePos();
+        if (tick < 0)
+            tick = m_ctrl.GetActivePos();
 
         if (m_mode == MultiAsSingle) {
             const std::string menu_name = switch_current_code ? _u8L("Switch code to Change extruder") : _u8L("Change extruder");
@@ -705,7 +715,7 @@ bool DSForLayers::render_multi_extruders_menu(bool switch_current_code/* = false
                     std::array<float, 4> rgba = decode_color_to_float_array(colors[i - 1]);
                     ImU32                icon_clr = IM_COL32(rgba[0] * 255.0f, rgba[1] * 255.0f, rgba[2] * 255.0f, rgba[3] * 255.0f);
                     if (ImGuiPureWrap::menu_item_with_icon(item_name.c_str(), "", ImVec2(14, 14) * m_scale, icon_clr, false, !is_active_extruder)) {
-                        add_code_as_tick(ToolChange, i);
+                        add_code_as_tick(ToolChange, i, tick);
                         ret = true;
                     }
                 }
@@ -727,7 +737,7 @@ bool DSForLayers::render_multi_extruders_menu(bool switch_current_code/* = false
                     item_name += " (" + _u8L("used") + ")";
 
                 if (ImGuiPureWrap::menu_item_with_icon(item_name.c_str(), "")) {
-                    add_code_as_tick(ColorChange, i);
+                    add_code_as_tick(ColorChange, i, tick);
                     ret = true;
                 }
             }
@@ -815,47 +825,103 @@ void DSForLayers::render_cog_menu()
     }
 }
 
+static std::string tick_type_name(Type type)
+{
+    switch (type) {
+    case ColorChange: return _u8L("Color change");
+    case CustomGCode::PausePrint:  return _u8L("Pause print");
+    case ToolChange:  return _u8L("Tool change");
+    case Template:    return _u8L("Custom template");
+    default:          return _u8L("Custom G-code");
+    }
+}
+
 void DSForLayers::render_edit_menu()
 {
     if (!m_show_edit_menu)
         return;
 
-    if (m_ticks.has_tick(m_ctrl.GetActivePos()) && ImGui::BeginPopup("edit_menu_popup")) {
-        std::set<TickCode>::iterator it = m_ticks.ticks.find(TickCode{ m_ctrl.GetActivePos()});
+    auto it = m_ticks.ticks.find(TickCode{ m_menu_tick });
+    if (it == m_ticks.ticks.end() || !ImGui::BeginPopup("edit_menu_popup"))
+        return;
 
-        if (it->type == ToolChange) {
-            if (render_multi_extruders_menu(true)) {
-                ImGui::EndPopup();
-                return;
-            }
+    // Copy: menu actions may open dialogs and change the ticks.
+    const TickCode tick_code = *it;
+    const int      tick      = tick_code.tick;
+    const int      max_tick  = m_ctrl.GetMaxPos();
+    const ImVec2   icon_sz   = ImVec2(14, 14);
+
+    ImGui::TextDisabled("%s", (tick_type_name(tick_code.type) + "  @ " + get_label(tick, ltHeightWithLayer)).c_str());
+    ImGui::Separator();
+
+    if (ImGuiPureWrap::begin_menu(_u8L("Marker type").c_str())) {
+        if (m_mode == SingleExtruder) {
+            const bool is_cc = tick_code.type == ColorChange;
+            if (ImGuiPureWrap::menu_item_with_icon(format(_u8L("Color change (%1%)"), gcode(ColorChange)).c_str(), "", icon_sz, 0, is_cc, !is_cc))
+                change_tick_type(tick, ColorChange);
         }
-        else {
-            std::string edit_item_name = it->type == CustomGCode::ColorChange ? _u8L("Edit color") :
-                                         it->type == CustomGCode::PausePrint  ? _u8L("Edit pause print message") :
-                                                                                _u8L("Edit custom G-code");
-            if (ImGuiPureWrap::menu_item_with_icon(edit_item_name.c_str(), "")) {
-                edit_tick();
-                ImGui::EndPopup();
-                return;
-            }
+        else
+            render_multi_extruders_menu(true, tick);
+
+        const bool is_pause = tick_code.type == CustomGCode::PausePrint;
+        if (ImGuiPureWrap::menu_item_with_icon(format(_u8L("Pause print (%1%)"), gcode(CustomGCode::PausePrint)).c_str(), "", icon_sz, 0, is_pause, !is_pause))
+            change_tick_type(tick, CustomGCode::PausePrint);
+
+        const bool is_custom = tick_code.type == Custom;
+        if (ImGuiPureWrap::menu_item_with_icon((_u8L("Custom G-code") + "...").c_str(), "", icon_sz, 0, is_custom, !is_custom))
+            change_tick_type(tick, Custom);
+
+        if (!gcode(Template).empty()) {
+            const bool is_template = tick_code.type == Template;
+            if (ImGuiPureWrap::menu_item_with_icon(_u8L("Custom template").c_str(), "", icon_sz, 0, is_template, !is_template))
+                change_tick_type(tick, Template);
         }
-
-        if (it->type == ColorChange && m_mode == MultiAsSingle) {
-            if (render_multi_extruders_menu(true)) {
-                ImGui::EndPopup();
-                return;
-            }
-        }
-
-        std::string delete_item_name =  it->type == CustomGCode::ColorChange ? _u8L("Delete color change") :
-                                        it->type == CustomGCode::ToolChange  ? _u8L("Delete tool change") :
-                                        it->type == CustomGCode::PausePrint  ? _u8L("Delete pause print") :
-                                                                               _u8L("Delete custom G-code");
-        if (ImGuiPureWrap::menu_item_with_icon(delete_item_name.c_str(), ""))
-            delete_current_tick();
-
-        ImGui::EndPopup();
+        ImGuiPureWrap::end_menu();
     }
+
+    if (tick_code.type == ColorChange) {
+        if (ImGuiPureWrap::menu_item_with_icon((_u8L("Edit color") + "...").c_str(), ""))
+            edit_tick(tick);
+    }
+    else if (tick_code.type == CustomGCode::PausePrint) {
+        if (ImGuiPureWrap::menu_item_with_icon((_u8L("Edit pause print message") + "...").c_str(), ""))
+            edit_tick(tick);
+    }
+
+    if (tick_code.type == Custom || tick_code.type == Template) {
+        if (ImGuiPureWrap::menu_item_with_icon((_u8L("Edit G-code") + "...").c_str(), ""))
+            edit_tick(tick);
+    }
+    else if (ImGuiPureWrap::menu_item_with_icon((_u8L("Edit G-code (converts to custom)") + "...").c_str(), ""))
+        change_tick_type(tick, Custom);
+
+    ImGui::Separator();
+
+    const int tick_up   = m_ticks.neighbour_free_tick(tick, 1, max_tick);
+    const int tick_down = m_ticks.neighbour_free_tick(tick, -1, max_tick);
+    if (ImGuiPureWrap::menu_item_with_icon(_u8L("Move up one layer").c_str(), "", icon_sz, 0, false, tick_up > 0))
+        move_tick(tick, tick_up);
+    if (ImGuiPureWrap::menu_item_with_icon(_u8L("Move down one layer").c_str(), "", icon_sz, 0, false, tick_down > 0))
+        move_tick(tick, tick_down);
+    if (ImGuiPureWrap::menu_item_with_icon((_u8L("Move to height") + "...").c_str(), "")) {
+        m_jump_moves_tick     = true;
+        m_jump_error.clear();
+        m_jump_to_value       = m_values[tick];
+        m_show_get_jump_value = true;
+        m_imgui->set_requires_extra_frame();
+    }
+
+    ImGui::Separator();
+
+    if (ImGuiPureWrap::menu_item_with_icon(format(_u8L("Delete %1%"), tick_type_name(tick_code.type)).c_str(), "")) {
+        if (auto del_it = m_ticks.ticks.find(TickCode{ tick }); del_it != m_ticks.ticks.end()) {
+            m_ticks.ticks.erase(del_it);
+            update_draw_scroll_line_cb();
+            process_ticks_changed();
+        }
+    }
+
+    ImGui::EndPopup();
 }
 
 bool DSForLayers::render_button(const wchar_t btn_icon, const wchar_t btn_icon_hovered, const std::string& label_id, const ImVec2& pos, FocusedItem focus, int tick /*= -1*/)
@@ -886,8 +952,7 @@ bool DSForLayers::render_button(const wchar_t btn_icon, const wchar_t btn_icon_h
     ImGui::SetCursorPos(ImVec2(0, 0));
     const bool ret = m_imgui->image_button(g.HoveredWindow == g.CurrentWindow ? btn_icon_hovered : btn_icon, tooltip, false);
 
-    if (tick > 0 && tick == m_ctrl.GetActivePos() && g.HoveredWindow == g.CurrentWindow && g.IO.MouseClicked[1])
-        m_show_edit_menu = true;
+    process_tick_mouse(tick, g.HoveredWindow == g.CurrentWindow);
 
     ImGuiPureWrap::end();
 
@@ -897,13 +962,173 @@ bool DSForLayers::render_button(const wchar_t btn_icon, const wchar_t btn_icon_h
     return ret;
 }
 
+bool DSForLayers::render_tick_swatch(const std::string& label_id, const ImVec2& pos, float side, ImU32 color, int tick)
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_::ImGuiStyleVar_WindowBorderSize, 0);
+    ImGui::PushStyleVar(ImGuiStyleVar_::ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_::ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleColor(ImGuiCol_::ImGuiCol_WindowBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+
+    const int windows_flag =  ImGuiWindowFlags_NoTitleBar
+                            | ImGuiWindowFlags_NoCollapse
+                            | ImGuiWindowFlags_NoMove
+                            | ImGuiWindowFlags_NoResize
+                            | ImGuiWindowFlags_NoScrollbar
+                            | ImGuiWindowFlags_NoScrollWithMouse
+                            | ImGuiWindowFlags_NoFocusOnAppearing;
+
+    ImGuiPureWrap::set_next_window_pos(pos.x, pos.y, ImGuiCond_Always);
+    ImGuiPureWrap::begin(label_id + "##btn_win", windows_flag);
+
+    ImGuiContext& g = *GImGui;
+    const bool hovered = g.HoveredWindow == g.CurrentWindow;
+
+    ImGui::SetCursorPos(ImVec2(0, 0));
+    const bool ret = ImGui::InvisibleButton("##swatch", ImVec2(side, side));
+
+    const float inset  = 0.25f * side;
+    const ImVec2 p_min = ImGui::GetItemRectMin() + ImVec2(inset, inset);
+    const ImVec2 p_max = ImGui::GetItemRectMax() - ImVec2(inset, inset);
+    const ImU32 border = ImGui::ColorConvertFloat4ToU32(hovered ? ImGuiPureWrap::COL_ORANGE_LIGHT : ImGuiPureWrap::COL_ORANGE_DARK);
+    ImDrawList* draw_list = ImGui::GetWindowDrawList();
+    draw_list->AddRectFilled(p_min, p_max, color, 2.0f * m_scale);
+    draw_list->AddRect(p_min, p_max, border, 2.0f * m_scale, 0, hovered ? 2.0f * m_scale : 1.0f * m_scale);
+
+    if (hovered && m_allow_editing && m_drag_tick < 0) {
+        m_focus = fiTick;
+        ImGuiPureWrap::tooltip(get_tooltip(tick), ImGui::GetFontSize() * 20.f);
+    }
+    process_tick_mouse(tick, hovered);
+
+    ImGuiPureWrap::end();
+
+    ImGui::PopStyleColor(1);
+    ImGui::PopStyleVar(3);
+
+    return ret;
+}
+
+void DSForLayers::process_tick_mouse(int tick, bool hovered)
+{
+    if (tick <= 0 || !hovered || !can_edit())
+        return;
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
+        open_tick_menu(tick);
+    else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && m_ticks.has_tick(tick)) {
+        m_drag_tick   = tick;
+        m_drag_target = tick;
+    }
+}
+
+int DSForLayers::tick_from_coord(float coord, const ImRect& slideable_region) const
+{
+    const int   min_pos = std::max(1, m_ctrl.GetMinPos());
+    const int   max_pos = m_ctrl.GetMaxPos();
+    const float height  = slideable_region.Max.y - slideable_region.Min.y;
+    if (height <= 0.f || max_pos <= m_ctrl.GetMinPos())
+        return -1;
+
+    const float ratio = std::clamp(1.f - (coord - slideable_region.Min.y) / height, 0.f, 1.f);
+    const int   pos   = m_ctrl.GetMinPos() + int(std::lround(ratio * float(max_pos - m_ctrl.GetMinPos())));
+    return std::clamp(pos, min_pos, max_pos);
+}
+
+void DSForLayers::process_tick_drag(const ImRect& slideable_region)
+{
+    if (m_drag_tick < 0)
+        return;
+
+    if (!m_ticks.has_tick(m_drag_tick)) {
+        m_drag_tick = m_drag_target = -1;
+        return;
+    }
+
+    if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (!ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+            return;
+
+        const int target = tick_from_coord(ImGui::GetIO().MousePos.y, slideable_region);
+        if (target > 0 && (target == m_drag_tick || !m_ticks.has_tick(target)))
+            m_drag_target = target;
+
+        // preview of the new position
+        const float  y        = m_ctrl.GetPositionInRect(m_drag_target, slideable_region);
+        const float  x_center = slideable_region.GetCenter().x;
+        const float  half_w   = 23.f * m_scale;
+        const ImU32  clr      = ImGui::ColorConvertFloat4ToU32(ImGuiPureWrap::COL_ORANGE_LIGHT);
+        const std::string label = get_label(m_drag_target, ltHeightWithLayer);
+        const ImVec2 text_sz  = ImGui::CalcTextSize(label.c_str());
+
+        ImDrawList* draw_list = ImGui::GetForegroundDrawList();
+        draw_list->AddLine(ImVec2(x_center - half_w, y), ImVec2(x_center + half_w, y), clr, 2.f * m_scale);
+        const ImVec2 text_pos = ImVec2(x_center - half_w - text_sz.x - 6.f * m_scale, y - 0.5f * text_sz.y);
+        draw_list->AddRectFilled(text_pos - ImVec2(3.f, 1.f) * m_scale, text_pos + text_sz + ImVec2(3.f, 1.f) * m_scale,
+                                 ImGui::ColorConvertFloat4ToU32(ImGuiPureWrap::COL_WINDOW_BACKGROUND), 3.f * m_scale);
+        draw_list->AddText(text_pos, clr, label.c_str());
+        return;
+    }
+
+    // mouse released
+    const int from = m_drag_tick;
+    const int to   = m_drag_target;
+    m_drag_tick = m_drag_target = -1;
+    if (to > 0 && to != from)
+        move_tick(from, to);
+    m_imgui->set_requires_extra_frame();
+}
+
+ImU32 DSForLayers::get_tick_color(std::set<TickCode>::const_iterator it, ImU32 default_color) const
+{
+    const std::string clr_str = m_mode == SingleExtruder ? it->color :
+                                it->type == ToolChange   ? m_ticks.get_color_for_tool_change_tick(it) :
+                                                           m_ticks.get_color_for_color_change_tick(it);
+    if (clr_str.empty())
+        return default_color;
+    const std::array<float, 4> rgba = decode_color_to_float_array(clr_str);
+    return IM_COL32(rgba[0] * 255.0f, rgba[1] * 255.0f, rgba[2] * 255.0f, rgba[3] * 255.0f);
+}
+
+void DSForLayers::open_tick_menu(int tick)
+{
+    if (!m_ticks.has_tick(tick))
+        return;
+    m_menu_tick      = tick;
+    m_show_edit_menu = true;
+    m_imgui->set_requires_extra_frame();
+}
+
+void DSForLayers::move_tick(int from, int to)
+{
+    if (!m_ticks.move_tick(from, to, m_ctrl.GetMaxPos()))
+        return;
+    if (m_menu_tick == from)
+        m_menu_tick = to;
+    if (m_ctrl.GetActivePos() == from)
+        m_ctrl.IsActiveHigherThumb() ? SetHigherPos(to) : SetLowerPos(to);
+    update_draw_scroll_line_cb();
+    process_ticks_changed();
+}
+
+bool DSForLayers::change_tick_type(int tick, Type type)
+{
+    if (!m_ticks.check_ticks_changed_event(type, m_mode)) {
+        process_ticks_changed();
+        return false;
+    }
+    if (!m_ticks.change_tick_type(tick, type, std::max<int>(1, m_ticks.only_extruder_id), m_values[tick]))
+        return false;
+    update_draw_scroll_line_cb();
+    process_ticks_changed();
+    return true;
+}
+
 bool DSForLayers::render_jump_to_window(const ImVec2& pos, double* active_value, double min_z, double max_z)
 {
     if (!m_show_get_jump_value)
         return false;
 
-    const std::string   msg_text    = _u8L("Enter the height you want to jump to") + ":";
-    const std::string   win_name    = _u8L("Jump to height") + "##btn_win";
+    const std::string   msg_text    = m_jump_moves_tick ? _u8L("Move the marker to height") + ":" : _u8L("Enter the height you want to jump to") + ":";
+    const std::string   win_name    = (m_jump_moves_tick ? _u8L("Move marker") : _u8L("Jump to height")) + "##btn_win";
     const ImVec2        msg_size    = ImGui::CalcTextSize(msg_text.c_str(), NULL, true);
 
     const float         ctrl_pos_x  = msg_size.x + 15 * m_scale;
@@ -952,6 +1177,9 @@ bool DSForLayers::render_jump_to_window(const ImVec2& pos, double* active_value,
         ImGui::PopItemFlag();
         ImGui::PopStyleVar();
     }
+
+    if (!m_jump_error.empty())
+        ImGui::TextColored(ImGuiPureWrap::COL_ORANGE_LIGHT, "%s", m_jump_error.c_str());
 
     ImGui::End();
 
@@ -1268,11 +1496,13 @@ std::string DSForLayers::get_tooltip(int tick/*=-1*/)
                            "Check your settings to avoid redundant color changes.");
 
         // Show list of actions with existing tick
-        if (m_focus == fiActionIcon)
-        tooltip += "\n\n" + _u8L("Delete tick mark - Left click or press \"-\" key") + "\n" + (
-                      is_osx ? 
-                   _u8L("Edit tick mark - Ctrl + Left click") :
-                   _u8L("Edit tick mark - Right click") );
+        if (can_edit()) {
+            tooltip += "\n\n";
+            if (m_focus == fiActionIcon)
+                tooltip += _u8L("Delete tick mark - Left click or press \"-\" key") + "\n";
+            tooltip += _u8L("Change type, move or edit G-code - Right click") + "\n" +
+                       _u8L("Move to another layer - Drag the icon");
+        }
     }
 
     return tooltip;
@@ -1292,9 +1522,10 @@ void DSForLayers::auto_color_change()
     }
 }
 
-void DSForLayers::add_code_as_tick(Type type, int selected_extruder/* = -1*/)
+void DSForLayers::add_code_as_tick(Type type, int selected_extruder/* = -1*/, int tick/* = -1*/)
 {
-    const int tick = m_ctrl.GetActivePos();
+    if (tick < 0)
+        tick = m_ctrl.GetActivePos();
 
     if (!m_ticks.check_ticks_changed_event(type, m_mode)) {
         process_ticks_changed();
@@ -1386,6 +1617,8 @@ void DSForLayers::jump_to_value()
 {
     //Init "jump to value";
     m_show_get_jump_value = true;
+    m_jump_moves_tick = false;
+    m_jump_error.clear();
     m_jump_to_value = m_values[m_ctrl.GetActivePos()];
 
     m_imgui->set_requires_extra_frame();
@@ -1393,6 +1626,27 @@ void DSForLayers::jump_to_value()
 
 void DSForLayers::process_jump_to_value()
 {
+    if (m_jump_moves_tick) {
+        const int to = m_ticks.get_tick_from_value(m_jump_to_value, true);
+        if (!m_ticks.has_tick(m_menu_tick)) {
+            m_show_get_jump_value = false;
+            return;
+        }
+        if (to < 1) {
+            m_jump_error = _u8L("There is no layer at this height.");
+            return;
+        }
+        if (to != m_menu_tick && m_ticks.has_tick(to)) {
+            m_jump_error = format(_u8L("The layer at %1% mm already has a marker."), get_label(to, ltHeight));
+            return;
+        }
+        m_show_get_jump_value = false;
+        m_jump_moves_tick     = false;
+        m_jump_error.clear();
+        move_tick(m_menu_tick, to);
+        return;
+    }
+
     if (int tick_value = m_ticks.get_tick_from_value(m_jump_to_value, true); tick_value > 0.0) {
         m_show_get_jump_value = false;
 

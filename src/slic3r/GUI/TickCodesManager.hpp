@@ -159,6 +159,15 @@ public:
     bool switch_code_for_tick(std::set<TickCode>::iterator it, Type type_to, const int extruder);
     void erase_all_ticks_with_code(Type type);
 
+    // Move the tick at `from` to the free tick `to`. Returns false if `to` is occupied or invalid.
+    bool move_tick(int from, int to, int max_tick);
+    // Nearest tick index from `from` in direction `dir` (+1/-1) without a tick on it, or -1.
+    int  neighbour_free_tick(int from, int dir, int max_tick) const;
+    // Change type of the tick. May open a dialog (color / pause message / custom G-code).
+    bool change_tick_type(int tick, Type type_to, int extruder, double print_z);
+    // G-code which is emitted for the tick, used to prefill the editor when converting to Custom.
+    std::string command_for_tick(const TickCode& tick);
+
     ConflictType    is_conflict_tick(const TickCode& tick, Mode main_mode, double print_z);
 
     int             get_tick_from_value(double value, bool force_lower_bound = false);
